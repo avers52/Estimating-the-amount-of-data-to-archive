@@ -9,6 +9,9 @@ export interface AlgorithmResponseDto {
   is_creator: number;
   likes_count: number;
   is_liked: number;
+  feed_position?: number;
+  feed_batch_position?: number;
+  feed_batch_size?: number;
 }
 
 export function toAlgorithmDto(
@@ -29,4 +32,12 @@ export function toAlgorithmDto(
     likes_count: likesCount,
     is_liked: isLiked ? 1 : 0,
   };
+}
+
+export interface CatalogResponseDto {
+  items: AlgorithmResponseDto[];
+  total: number;
+  page: number;
+  limit: number;
+  query_ms: number;
 }

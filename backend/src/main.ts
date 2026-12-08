@@ -19,7 +19,7 @@ async function bootstrap() {
   app.use(
     session({
       name: 'connect.sid',
-      secret: 'compression-secret-session-key', // секретный ключ подписи сессии
+      secret: process.env.SESSION_SECRET ?? 'compression-secret-session-key', // секретный ключ подписи сессии
       resave: false,
       saveUninitialized: false,
       cookie: {
@@ -29,6 +29,8 @@ async function bootstrap() {
       },
     }),
   );
+
+  app.enableShutdownHooks();
 
   // 3. Настройка Swagger
   const config = new DocumentBuilder()

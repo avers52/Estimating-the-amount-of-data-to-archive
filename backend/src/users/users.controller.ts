@@ -35,6 +35,9 @@ export class UsersController {
   @ApiResponse({ status: 401, description: 'Неверный логин или пароль' })
   async login(@Body() body: AuthCredentialsDto, @Req() req: Request) {
     const user = await this.usersService.validateUser(body.login, body.password);
+    await new Promise<void>((resolve, reject) => {
+      req.session.regenerate(err => err ? reject(err) : resolve());
+    });
     (req.session as any).userId = user.id;
 
     return {

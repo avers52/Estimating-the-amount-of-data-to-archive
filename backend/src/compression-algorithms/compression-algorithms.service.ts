@@ -5,12 +5,14 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, MoreThanOrEqual } from 'typeorm';
+import { Repository } from 'typeorm';
 import { CompressionAlgorithm, AlgorithmStatus } from './entities/compression-algorithm.entity';
 import { AlgorithmLike } from './entities/algorithm-like.entity';
 import { MinioService } from '../common/minio.service';
-import { toAlgorithmDto, AlgorithmResponseDto } from './dto/algorithm-response.dto';
+import { toAlgorithmDto, AlgorithmResponseDto, CatalogResponseDto } from './dto/algorithm-response.dto';
 import { UploadedFile } from '../common/uploaded-file.interface';
+import { RedisFeedService } from './redis-feed.service';
+import { performance } from 'node:perf_hooks';
 
 @Injectable()
 export class CompressionAlgorithmsService {
@@ -20,89 +22,51 @@ export class CompressionAlgorithmsService {
     @InjectRepository(AlgorithmLike)
     private readonly likeRepo: Repository<AlgorithmLike>,
     private readonly minioService: MinioService,
+    private readonly redisFeed: RedisFeedService,
   ) {}
 
-  // 1. GET /api/compression-algorithms — список опубликованных алгоритмов (публичный)
-  async getCatalog(minRatio?: number, currentUserId?: number): Promise<AlgorithmResponseDto[]> {
-    const where: any = { algorithm_status: AlgorithmStatus.PUBLISHED };
-
-    if (minRatio !== undefined && !isNaN(minRatio)) {
-      where.compression_ratio = MoreThanOrEqual(minRatio);
-    }
-
-    const items = await this.algoRepo.find({
-      where,
-      order: { algorithm_id: 'ASC' },
-    });
-
-    return Promise.all(
-      items.map(async (algo) => {
-        const likesCount = await this.likeRepo.count({
-          where: { algorithm_id: algo.algorithm_id },
-        });
-
-        const isLiked = currentUserId
-          ? await this.likeRepo.exists({
-              where: {
-                algorithm_id: algo.algorithm_id,
-                user_id: currentUserId,
-              },
-            })
-          : false;
-
-        return toAlgorithmDto(algo, currentUserId ?? 0, likesCount, isLiked);
-      }),
-    );
+  // 1. Paginated catalog. The query ordering matches the partial B-tree index.
+  async getCatalog(minRatio: number, page: number, limit: number, currentUserId?: number): Promise<CatalogResponseDto> {
+    const started = performance.now();
+    const [items, total] = await this.algoRepo.createQueryBuilder('algo')
+      // Fixed literal predicate lets PostgreSQL use the partial index even with a generic plan.
+      .where("algo.algorithm_status = 'published'")
+      .andWhere('algo.compression_ratio >= :ratio', { ratio: minRatio })
+      .orderBy('algo.compression_ratio', 'ASC')
+      .addOrderBy('algo.algorithm_id', 'ASC')
+      .skip((page - 1) * limit)
+      .take(limit)
+      .getManyAndCount();
+    const query_ms = Number((performance.now() - started).toFixed(2));
+    return { items: await Promise.all(items.map(algo => this.decorate(algo, currentUserId))), total, page, limit, query_ms };
   }
 
-  // 2. GET /api/compression-algorithms/feed — лента алгоритмов (публичный)
-  async getFeed(currentId?: string, isNext?: boolean, currentUserId?: number): Promise<AlgorithmResponseDto> {
-    let targetAlgo: CompressionAlgorithm | null = null;
+  private async decorate(algo: CompressionAlgorithm, currentUserId?: number): Promise<AlgorithmResponseDto> {
+    const likesCount = await this.likeRepo.count({ where: { algorithm_id: algo.algorithm_id } });
+    const isLiked = currentUserId ? await this.likeRepo.exists({ where: { algorithm_id: algo.algorithm_id, user_id: currentUserId } }) : false;
+    return toAlgorithmDto(algo, currentUserId ?? 0, likesCount, isLiked);
+  }
 
-    if (currentId) {
-      const parsedId = parseInt(currentId, 10);
-      if (isNext) {
-        targetAlgo = await this.algoRepo
-          .createQueryBuilder('algo')
-          .where('algo.algorithm_status = :status', { status: AlgorithmStatus.PUBLISHED })
-          .andWhere('algo.algorithm_id > :id', { id: parsedId })
-          .orderBy('algo.algorithm_id', 'ASC')
-          .getOne();
-      } else {
-        targetAlgo = await this.algoRepo.findOne({
-          where: {
-            algorithm_id: parsedId,
-            algorithm_status: AlgorithmStatus.PUBLISHED,
-          },
-        });
-      }
+  // Create the feed as soon as the application requests its initial catalog.
+  async initializeFeed(sessionId: string, currentUserId?: number): Promise<void> {
+    try { await this.redisFeed.ensure(sessionId, currentUserId); }
+    catch (error) { if (!(error instanceof NotFoundException)) throw error; }
+  }
+
+  async getFeed(sessionId: string, currentId?: number, isNext = false, currentUserId?: number): Promise<AlgorithmResponseDto> {
+    if (currentId !== undefined && !isNext) {
+      const algo = await this.algoRepo.findOne({ where: { algorithm_id: currentId, algorithm_status: AlgorithmStatus.PUBLISHED } });
+      if (!algo) throw new NotFoundException('Алгоритм не найден');
+      return this.decorate(algo, currentUserId);
     }
-
-    if (!targetAlgo) {
-      targetAlgo = await this.algoRepo.findOne({
-        where: { algorithm_status: AlgorithmStatus.PUBLISHED },
-        order: { algorithm_id: 'ASC' },
-      });
+    let entry = await this.redisFeed.getEntry(sessionId, currentUserId, isNext, currentId);
+    // Skip records that have been deleted since the batch was built.
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const algo = await this.algoRepo.findOne({ where: { algorithm_id: entry.id, algorithm_status: AlgorithmStatus.PUBLISHED } });
+      if (algo) return { ...await this.decorate(algo, currentUserId), feed_position: entry.position, feed_batch_position: entry.batchPosition, feed_batch_size: entry.batchSize };
+      entry = await this.redisFeed.getEntry(sessionId, currentUserId, true, entry.id);
     }
-
-    if (!targetAlgo) {
-      throw new NotFoundException('Опубликованные алгоритмы сжатия не найдены');
-    }
-
-    const likesCount = await this.likeRepo.count({
-      where: { algorithm_id: targetAlgo.algorithm_id },
-    });
-
-    const isLiked = currentUserId
-      ? await this.likeRepo.exists({
-          where: {
-            algorithm_id: targetAlgo.algorithm_id,
-            user_id: currentUserId,
-          },
-        })
-      : false;
-
-    return toAlgorithmDto(targetAlgo, currentUserId ?? 0, likesCount, isLiked);
+    throw new NotFoundException('Опубликованные алгоритмы сжатия не найдены');
   }
 
   // 3. GET /api/compression-algorithms/draft — получение черновика авторизованного создателя

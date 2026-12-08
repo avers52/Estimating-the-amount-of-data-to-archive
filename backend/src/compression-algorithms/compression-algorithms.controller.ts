@@ -1,5 +1,6 @@
 import {
   Controller,
+  BadRequestException,
   Get,
   Post,
   Put,
@@ -25,7 +26,7 @@ import {
 } from '@nestjs/swagger';
 import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import { CompressionAlgorithmsService } from './compression-algorithms.service';
-import { AlgorithmResponseDto } from './dto/algorithm-response.dto';
+import { AlgorithmResponseDto, CatalogResponseDto } from './dto/algorithm-response.dto';
 import { UploadedFile } from '../common/uploaded-file.interface';
 import { AuthGuard } from '../common/guards/auth.guard';
 import { CurrentUserId } from '../common/decorators/current-user-id.decorator';
@@ -37,32 +38,51 @@ import { Request } from 'express';
 export class CompressionAlgorithmsController {
   constructor(private readonly algoService: CompressionAlgorithmsService) {}
 
-  // 1. Публичный доступ: просмотр каталога
+  // 1. Public catalog: bounded pagination and indexed filter.
   @Get()
-  @ApiOperation({ summary: 'Каталог опубликованных алгоритмов (публичный доступ без авторизации)' })
-  @ApiQuery({ name: 'min_compression_ratio', required: false, type: Number, example: 2.0 })
-  @ApiResponse({ status: 200, description: 'Список опубликованных алгоритмов сжатия' })
+  @ApiOperation({ summary: 'Каталог опубликованных алгоритмов с пагинацией' })
+  @ApiQuery({ name: 'min_compression_ratio', required: false, type: Number, example: 5.0 })
+  @ApiQuery({ name: 'page', required: false, type: Number, example: 1 })
+  @ApiQuery({ name: 'limit', required: false, type: Number, example: 12 })
+  @ApiResponse({ status: 200, description: 'items, total, page, limit, query_ms' })
   async getCatalog(
-    @Query('min_compression_ratio') minRatio?: string,
+    @Req() req: Request,
+    @Query('min_compression_ratio') minRatio = '0',
+    @Query('page') pageValue = '1',
+    @Query('limit') limitValue = '12',
     @CurrentUserId() userId?: number,
-  ): Promise<AlgorithmResponseDto[]> {
-    const parsed = minRatio ? parseFloat(minRatio) : undefined;
-    return this.algoService.getCatalog(parsed, userId);
+  ): Promise<CatalogResponseDto> {
+    const ratio = Number(minRatio), page = Number(pageValue), limit = Number(limitValue);
+    if (!Number.isFinite(ratio) || ratio < 0 || ratio > 99.99 || !Number.isSafeInteger(page) || page < 1 ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger((page - 1) * limit) || (page - 1) * limit > 2147483647) {
+      throw new BadRequestException('Некорректные параметры пагинации: page >= 1, limit от 1 до 100, степень сжатия от 0 до 99.99');
+    }
+    // saveUninitialized=false: writing to the session makes Express issue a guest cookie.
+    (req.session as any).feedInitialized = true;
+    await this.algoService.initializeFeed(req.sessionID, userId);
+    return this.algoService.getCatalog(ratio, page, limit, userId);
   }
 
-  // 2. Публичный доступ: лента алгоритмов
+  // 2. Public feed: current/next entry from Redis, or a specific catalog card.
   @Get('feed')
-  @ApiOperation({ summary: 'Лента опубликованных алгоритмов (публичный доступ без авторизации)' })
+  @ApiOperation({ summary: 'Случайная сессионная лента из Redis' })
   @ApiQuery({ name: 'algorithm_id', required: false, type: Number, example: 1 })
   @ApiQuery({ name: 'next', required: false, type: Boolean, example: true })
-  @ApiResponse({ status: 200, description: 'Алгоритм ленты' })
+  @ApiResponse({ status: 200, description: 'Алгоритм и позиция в ленте' })
   @ApiResponse({ status: 404, description: 'Алгоритмы не найдены' })
   async getFeed(
+    @Req() req: Request,
     @Query('algorithm_id') id?: string,
     @Query('next') next?: string,
     @CurrentUserId() userId?: number,
   ): Promise<AlgorithmResponseDto> {
-    return this.algoService.getFeed(id, next === 'true', userId);
+    const parsedId = id === undefined ? undefined : Number(id);
+    if (parsedId !== undefined && (!Number.isSafeInteger(parsedId) || parsedId < 1 || parsedId > 2147483647)) {
+      throw new BadRequestException('Некорректный algorithm_id');
+    }
+    if (next !== undefined && next !== 'true' && next !== 'false') throw new BadRequestException('Некорректный next');
+    (req.session as any).feedInitialized = true;
+    return this.algoService.getFeed(req.sessionID, parsedId, next === 'true', userId);
   }
 
   // 3. Защищенный доступ: получение черновика
